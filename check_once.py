@@ -35,9 +35,13 @@ def send_telegram(text):
 
 def load_seen():
     if not os.path.exists(DATA_FILE):
-        return None
-    with open(DATA_FILE, "r", encoding="utf-8") as f:
-        return set(json.load(f))
+        return set()
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return set(data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
 
 
 def save_seen(urls):
@@ -58,7 +62,7 @@ def clean_author(text):
         return ""
     text = " ".join(text.split())
     text = re.sub(
-        r"^(?:by|author|created by|creator|uploaded by|автор)\s*:?\s*",
+        r"^(?:by|author|created by|creator|uploaded by|mod by|written by|автор)\s*:?\s*",
         "",
         text,
         flags=re.IGNORECASE,
@@ -76,23 +80,30 @@ def is_mod_url(full_url):
     if parsed.query:
         return False
 
-    path = parsed.path.rstrip("/")
-    lower_path = path.lower()
-
-    if not ("/mods/" in lower_path or "/mod/" in lower_path):
-        return False
-    if lower_path in ("/en/mods", "/mods", "/en/mod", "/mod"):
-        return False
-    if ":" in lower_path:
+    segments = [s.lower() for s in parsed.path.strip("/").split("/") if s]
+    # У модов на gta6-mods.fr адрес вида /en/nazvanie-moda/ (ровно 2 части пути)
+    if len(segments) != 2 or segments[0] != "en":
         return False
 
-    skip_parts = (
-        "/jsf/", "/pagenum/", "/page/", "/tax/", "/meta/",
-        "/category/", "/categories/", "/tag/", "/tags/",
-        "/author/", "/user/", "/profile/", "/member/",
-        "/upload", "/login", "/register", "/search", "/feed",
-    )
-    if any(part in lower_path for part in skip_parts):
+    slug = segments[1]
+    if ":" in slug:
+        return False
+    if slug.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".zip", ".rar", ".pdf", ".xml", ".json")):
+        return False
+
+    skip_slugs = {
+        "mods", "mod", "home", "about", "about-us", "contact", "contact-us",
+        "privacy-policy", "cookie-policy", "terms", "terms-of-use",
+        "terms-and-conditions", "legal", "legal-notice", "dmca",
+        "login", "register", "account", "my-account", "profile",
+        "upload", "submit", "submit-mod", "add-mod", "faq", "help",
+        "support", "blog", "news", "forum", "forums", "community",
+        "discord", "donate", "shop", "store", "search", "categories",
+        "tags", "authors", "creators", "users", "members", "sitemap",
+        "feed", "my-mods", "favorites", "bookmarks", "notifications",
+        "settings", "edit-profile", "reset-password", "lost-password",
+    }
+    if slug in skip_slugs:
         return False
 
     return True
@@ -122,7 +133,7 @@ def extract_author_from_area(area):
                 return cleaned
 
     pattern = re.compile(
-        r"^(?:by|author|created by|creator|uploaded by)\s*:?\s*([^\n]{2,50})$",
+        r"^(?:by|author|created by|creator|uploaded by|mod by)\s*:?\s*([^\n]{2,50})$",
         re.IGNORECASE,
     )
     for el in area.find_all(["span", "p", "div", "li", "a", "td"]):
@@ -185,6 +196,26 @@ def extract_author_from_jsonld(soup):
     return ""
 
 
+def extract_author_from_meta(soup):
+    meta_author = soup.find("meta", attrs={"name": "author"})
+    if meta_author and meta_author.get("content"):
+        cleaned = clean_author(meta_author["content"])
+        if cleaned:
+            return cleaned
+
+    for idx in ("1", "2"):
+        label = soup.find("meta", attrs={"name": f"twitter:label{idx}"})
+        data = soup.find("meta", attrs={"name": f"twitter:data{idx}"})
+        if label and data:
+            label_text = (label.get("content") or "").lower()
+            if any(word in label_text for word in ("author", "written", "creator", "écrit")):
+                cleaned = clean_author(data.get("content", ""))
+                if cleaned:
+                    return cleaned
+
+    return ""
+
+
 def get_mods():
     response = requests.get(URL, headers=HEADERS, timeout=20)
     if response.status_code == 403:
@@ -192,9 +223,15 @@ def get_mods():
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
-    mods = {}
+    for junk in soup.select("header, footer, nav, .jet-filters-pagination, .jet-smart-filters-pagination"):
+        junk.decompose()
 
-    cards = soup.select(".jet-listing-grid__item") or soup.select("article")
+    mods = {}
+    cards = (
+        soup.select("#gta6_archive_mods .jet-listing-grid__item")
+        or soup.select(".jet-listing-grid__item")
+        or soup.select("article")
+    )
 
     if cards:
         for card in cards:
@@ -234,9 +271,6 @@ def get_mods():
         if mods:
             return mods
 
-    for junk in soup.select("header, footer, nav, .jet-filters-pagination, .jet-smart-filters-pagination"):
-        junk.decompose()
-
     for link in soup.find_all("a", href=True):
         full_url = urljoin(URL, link["href"]).split("#")[0]
         if not is_mod_url(full_url):
@@ -248,92 +282,4 @@ def get_mods():
             if img and img.get("alt"):
                 title = clean_title(img["alt"])
 
-        if full_url not in mods or len(title) > len(mods[full_url]["title"]):
-            mods[full_url] = {"title": title, "author": ""}
-
-    return mods
-
-
-def get_mod_details(mod_url, fallback_title="", fallback_author=""):
-    title = fallback_title
-    author = fallback_author
-
-    try:
-        response = requests.get(mod_url, headers=HEADERS, timeout=20)
-        if response.ok:
-            soup = BeautifulSoup(response.text, "html.parser")
-            main_area = soup.find("main") or soup.find("article") or soup
-
-            for h1 in main_area.find_all("h1"):
-                if h1.find_parent(["header", "nav"]):
-                    continue
-                candidate = clean_title(h1.get_text(" ", strip=True))
-                if candidate and candidate.lower() != "gta6-mods":
-                    title = candidate
-                    break
-
-            if not title:
-                og_title = soup.find("meta", property="og:title")
-                if og_title and og_title.get("content"):
-                    title = clean_title(og_title["content"])
-
-            page_author = extract_author_from_area(main_area)
-            if not page_author:
-                page_author = extract_author_from_jsonld(soup)
-            if not page_author:
-                meta_author = soup.find("meta", attrs={"name": "author"})
-                if meta_author and meta_author.get("content"):
-                    page_author = clean_author(meta_author["content"])
-
-            if page_author:
-                author = page_author
-    except Exception:
-        pass
-
-    if not title:
-        slug = urlparse(mod_url).path.rstrip("/").split("/")[-1]
-        title = slug.replace("-", " ").capitalize()
-
-    if not author:
-        author = "Не указан"
-
-    return title, author
-
-
-def format_mod_message(title, author, mod_url):
-    return (
-        f"<b>{html.escape(title)}</b>\n"
-        f"Автор: {html.escape(author)}\n"
-        f"{html.escape(mod_url)}"
-    )
-
-
-def main():
-    if not BOT_TOKEN or not CHAT_ID:
-        raise RuntimeError("Не заданы секреты BOT_TOKEN или CHAT_ID.")
-
-    seen = load_seen()
-    current_mods = get_mods()
-
-    if seen is None:
-        seen = set(current_mods.keys())
-        save_seen(seen)
-        send_telegram(
-            f"Облачный парсер обновлен!\n"
-            f"Найдено модов на странице: {len(seen)}."
-        )
-        return
-
-    new_urls = [u for u in current_mods if u not in seen]
-    for mod_url in new_urls:
-        info = current_mods[mod_url]
-        title, author = get_mod_details(mod_url, info["title"], info["author"])
-        send_telegram(format_mod_message(title, author, mod_url))
-        seen.add(mod_url)
-
-    if new_urls:
-        save_seen(seen)
-
-
-if __name__ == "__main__":
-    main()
+        if full_url not in mods or len(title)
