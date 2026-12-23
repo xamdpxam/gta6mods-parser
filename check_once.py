@@ -282,4 +282,98 @@ def get_mods():
             if img and img.get("alt"):
                 title = clean_title(img["alt"])
 
-        if full_url not in mods or len(title)
+        if full_url not in mods or len(title) > len(mods[full_url]["title"]):
+            mods[full_url] = {"title": title, "author": ""}
+
+    return mods
+
+
+def get_mod_details(mod_url, fallback_title="", fallback_author=""):
+    title = fallback_title
+    author = fallback_author
+
+    try:
+        response = requests.get(mod_url, headers=HEADERS, timeout=20)
+        if response.ok:
+            soup = BeautifulSoup(response.text, "html.parser")
+            main_area = soup.find("main") or soup.find("article") or soup
+
+            for h1 in main_area.find_all("h1"):
+                if h1.find_parent(["header", "nav"]):
+                    continue
+                candidate = clean_title(h1.get_text(" ", strip=True))
+                if candidate and candidate.lower() != "gta6-mods":
+                    title = candidate
+                    break
+
+            if not title:
+                og_title = soup.find("meta", property="og:title")
+                if og_title and og_title.get("content"):
+                    title = clean_title(og_title["content"])
+
+            page_author = extract_author_from_area(main_area)
+            if not page_author:
+                page_author = extract_author_from_jsonld(soup)
+            if not page_author:
+                page_author = extract_author_from_meta(soup)
+
+            if page_author:
+                author = page_author
+    except Exception:
+        pass
+
+    if not title:
+        slug = urlparse(mod_url).path.rstrip("/").split("/")[-1]
+        title = slug.replace("-", " ").capitalize()
+
+    if not author:
+        author = "Не указан"
+
+    return title, author
+
+
+def format_mod_message(title, author, mod_url):
+    return (
+        f"<b>{html.escape(title)}</b>\n"
+        f"Автор: {html.escape(author)}\n"
+        f"{html.escape(mod_url)}"
+    )
+
+
+def main():
+    if not BOT_TOKEN or not CHAT_ID:
+        raise RuntimeError("Не заданы секреты BOT_TOKEN или CHAT_ID.")
+
+    seen = load_seen()
+    current_mods = get_mods()
+
+    if not current_mods:
+        print("Не найдено ни одного мода на странице. Файл seen_mods.json не изменен.")
+        return
+
+    if not seen:
+        seen = set(current_mods.keys())
+        save_seen(seen)
+        first_url = next(iter(current_mods))
+        info = current_mods[first_url]
+        title, author = get_mod_details(first_url, info["title"], info["author"])
+        preview = format_mod_message(title, author, first_url)
+        send_telegram(
+            f"Парсер настроен! Найдено модов на странице: {len(seen)}.\n\n"
+            f"Пример последнего мода:\n{preview}"
+        )
+        return
+
+    new_urls = [u for u in current_mods if u not in seen]
+    for mod_url in new_urls:
+        info = current_mods[mod_url]
+        title, author = get_mod_details(mod_url, info["title"], info["author"])
+        send_telegram(format_mod_message(title, author, mod_url))
+        seen.add(mod_url)
+
+    if new_urls:
+        save_seen(seen)
+
+
+if __name__ == "__main__":
+    main()
